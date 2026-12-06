@@ -1,0 +1,36 @@
+name: Build CyberEgg V1.7 Firmware (ESP32-S3 + 0.91 OLED)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-cyberegg:
+    name: Build ESP32-S3 (bread-compact-wifi + 0.91 OLED + Dual Wake Words)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and merge firmware binary
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          idf.py set-target esp32s3
+          idf.py build
+          idf.py merge-bin -o build/merged-binary.bin
+
+      - name: Upload merged-binary.bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyberegg-v1.7-esp32s3-091oled-merged-binary
+          path: build/merged-binary.bin
+          if-no-files-found: error

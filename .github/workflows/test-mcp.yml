@@ -1,0 +1,19 @@
+name: MCP host tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install host test dependencies
+        run: sudo apt-get update && sudo apt-get install -y g++ libcjson-dev libmbedtls-dev
+      - name: Test MCP dispatcher
+        env:
+          CXX: g++
+        run: python3 -B -m unittest discover -s scripts/tests -p test_mcp_server.py -v
