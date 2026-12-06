@@ -18,7 +18,7 @@ jobs:
       image: espressif/idf:release-v6.1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and merge firmware binary
         shell: bash
@@ -26,10 +26,10 @@ jobs:
           source "$IDF_PATH/export.sh"
           idf.py set-target esp32s3
           idf.py build
-          idf.py merge-bin -o build/merged-binary.bin
+          idf.py merge-bin
 
       - name: Upload merged-binary.bin
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cyberegg-v1.7-esp32s3-091oled-merged-binary
           path: build/merged-binary.bin

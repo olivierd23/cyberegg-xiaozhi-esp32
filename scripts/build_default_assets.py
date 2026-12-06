@@ -738,6 +738,12 @@ def read_custom_wake_word_from_sdkconfig(sdkconfig_path):
                 # Extract string value (remove quotes)
                 value = line.split('=', 1)[1].strip('"')
                 config_values['display'] = value
+            elif 'CONFIG_CUSTOM_WAKE_WORD_2=' in line and not line.startswith('#'):
+                value = line.split('=', 1)[1].strip('"')
+                config_values['wake_word_2'] = value
+            elif 'CONFIG_CUSTOM_WAKE_WORD_2_DISPLAY=' in line and not line.startswith('#'):
+                value = line.split('=', 1)[1].strip('"')
+                config_values['display_2'] = value
             elif 'CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=' in line and not line.startswith('#'):
                 # Extract numeric value
                 value = line.split('=', 1)[1]
@@ -755,11 +761,15 @@ def read_custom_wake_word_from_sdkconfig(sdkconfig_path):
         'wake_word' in config_values and 
         'display' in config_values and 
         'threshold' in config_values):
-        return {
+        result = {
             'wake_word': config_values['wake_word'],
             'display': config_values['display'],
             'threshold': config_values['threshold'] / 100.0  # Convert to decimal (20 -> 0.2)
         }
+        if config_values.get('wake_word_2'):
+            result['wake_word_2'] = config_values['wake_word_2']
+            result['display_2'] = config_values.get('display_2', config_values['wake_word_2'])
+        return result
     
     return None
 
@@ -1068,19 +1078,28 @@ def main():
         language = get_language_from_multinet_models(multinet_model_names)
         
         # Build multinet_model info structure
+        commands = [
+            {
+                "command": custom_wake_word_config['wake_word'],
+                "text": custom_wake_word_config['display'],
+                "action": "wake"
+            }
+        ]
+        if custom_wake_word_config.get('wake_word_2'):
+            commands.append({
+                "command": custom_wake_word_config['wake_word_2'],
+                "text": custom_wake_word_config['display_2'],
+                "action": "wake"
+            })
         multinet_model_info = {
             "language": language,
             "duration": 3000,  # Default duration in ms
             "threshold": custom_wake_word_config['threshold'],
-            "commands": [
-                {
-                    "command": custom_wake_word_config['wake_word'],
-                    "text": custom_wake_word_config['display'],
-                    "action": "wake"
-                }
-            ]
+            "commands": commands
         }
         print(f"  custom wake word: {custom_wake_word_config['wake_word']} ({custom_wake_word_config['display']})")
+        if custom_wake_word_config.get('wake_word_2'):
+            print(f"  custom wake word 2: {custom_wake_word_config['wake_word_2']} ({custom_wake_word_config['display_2']})")
         print(f"  wake word language: {language}")
         print(f"  wake word threshold: {custom_wake_word_config['threshold']}")
 
