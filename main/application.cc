@@ -667,6 +667,15 @@ void Application::InitializeProtocol() {
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+                    if (pending_deep_sleep_) {
+                        ESP_LOGW(TAG, "Low-battery TTS finished, entering Deep Sleep");
+                        if (protocol_) {
+                            protocol_->CloseAudioChannel();
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(300));
+                        Board::GetInstance().EnterDeepSleep();
+                        return;
+                    }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -725,6 +734,17 @@ void Application::InitializeProtocol() {
                 if (strcmp(command->valuestring, "reboot") == 0) {
                     // Do a reboot if user requests a OTA update
                     Schedule([this]() { Reboot(); });
+                } else if (strcmp(command->valuestring, "deep_sleep") == 0) {
+                    Schedule([this]() {
+                        pending_deep_sleep_ = true;
+                        if (GetDeviceState() != kDeviceStateSpeaking) {
+                            if (protocol_) {
+                                protocol_->CloseAudioChannel();
+                            }
+                            vTaskDelay(pdMS_TO_TICKS(200));
+                            Board::GetInstance().EnterDeepSleep();
+                        }
+                    });
                 } else {
                     ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
                 }
@@ -1464,6 +1484,34 @@ void Application::SetAecMode(AecMode mode) {
 }
 
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
+
+void Application::ReportBatteryEvent(const std::string& event, int level, bool charging) {
+    Schedule([this, event, level, charging]() {
+        bool is_sleep_event = (event == "low_battery_sleep");
+        if (is_sleep_event) {
+            pending_deep_sleep_ = true;
+        }
+        if (!protocol_) {
+            if (is_sleep_event) {
+                ESP_LOGW(TAG, "Protocol unavailable on critical low battery, entering Deep Sleep");
+                vTaskDelay(pdMS_TO_TICKS(300));
+                Board::GetInstance().EnterDeepSleep();
+            }
+            return;
+        }
+        if (!protocol_->IsAudioChannelOpened()) {
+            if (!protocol_->OpenAudioChannel()) {
+                ESP_LOGW(TAG, "Failed to open audio channel for battery event: %s", event.c_str());
+                if (is_sleep_event) {
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    Board::GetInstance().EnterDeepSleep();
+                }
+                return;
+            }
+        }
+        protocol_->SendBatteryEvent(event, level, charging);
+    });
+}
 
 void Application::ResetProtocol() {
     Schedule([this]() {

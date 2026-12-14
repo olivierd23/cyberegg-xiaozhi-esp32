@@ -67,6 +67,7 @@ public:
     // Called in the existing application/network-send context, never a timer callback.
     virtual void ProcessPending() {}
     virtual void SendWakeWordDetected(const std::string& wake_word);
+    virtual void SendBatteryEvent(const std::string& event, int level, bool charging);
     virtual void SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);

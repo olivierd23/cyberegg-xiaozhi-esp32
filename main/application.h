@@ -119,6 +119,7 @@ public:
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
+    void ReportBatteryEvent(const std::string& event, int level, bool charging);
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -157,6 +158,7 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    bool pending_deep_sleep_ = false;       // 极低电播报结束后自动进入 Deep Sleep
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

@@ -11,9 +11,19 @@
 #include "assets/lang_config.h"
 
 #include <esp_log.h>
+#include <esp_sleep.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
+#include <driver/gpio.h>
 #include <driver/i2c_master.h>
+#include <esp_adc/adc_oneshot.h>
+#include <esp_adc/adc_cali.h>
+#include <esp_adc/adc_cali_scheme.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <mutex>
 
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
@@ -31,6 +41,218 @@ private:
     Button touch_button_;
     Button volume_up_button_;
     Button volume_down_button_;
+
+    // V1.7 扩展板电量监测（GPIO10 分压 ADC: 1.5kΩ / 4.7kΩ, GPIO12 TP4054 CHGR 低电平充电）
+    adc_oneshot_unit_handle_t battery_adc_handle_ = nullptr;
+    adc_cali_handle_t battery_cali_handle_ = nullptr;
+    adc_channel_t battery_adc_channel_ = ADC_CHANNEL_9;
+    esp_timer_handle_t battery_timer_ = nullptr;
+    std::mutex battery_mutex_;
+    static constexpr int kBatteryFilterSize = 8;
+    int battery_mv_buf_[kBatteryFilterSize] = {0};
+    int battery_mv_count_ = 0;
+    int battery_mv_idx_ = 0;
+    int battery_level_ = 100;
+    bool battery_charging_ = false;
+    bool battery_ready_ = false;
+    bool last_stable_charging_ = false;
+    int level_before_charge_ = 100;
+    int charge_debounce_cnt_ = 0;
+    bool plugged_in_reported_ = false;
+    int low_bat_debounce_cnt_ = 0;
+    bool low_bat_sleep_triggered_ = false;
+    int battery_ticks_ = 0;
+
+    static int VoltageToPercent(int bat_mv) {
+        // 单节锂电池放电曲线分段线性插值（mV -> %）
+        struct Point { int mv; int pct; };
+        static constexpr Point kCurve[] = {
+            {4180, 100}, {4060, 90}, {3980, 80}, {3920, 70},
+            {3870, 60},  {3820, 50}, {3790, 40}, {3770, 30},
+            {3740, 20},  {3680, 15}, {3600, 10}, {3450, 5},
+            {3300, 0},
+        };
+        if (bat_mv >= kCurve[0].mv) return 100;
+        constexpr int n = sizeof(kCurve) / sizeof(kCurve[0]);
+        if (bat_mv <= kCurve[n - 1].mv) return 0;
+        for (int i = 0; i < n - 1; ++i) {
+            if (bat_mv <= kCurve[i].mv && bat_mv >= kCurve[i + 1].mv) {
+                int span_mv = kCurve[i].mv - kCurve[i + 1].mv;
+                int span_pct = kCurve[i].pct - kCurve[i + 1].pct;
+                return kCurve[i + 1].pct + (bat_mv - kCurve[i + 1].mv) * span_pct / span_mv;
+            }
+        }
+        return 0;
+    }
+
+    int ReadBatteryMillivolts() {
+        if (!battery_adc_handle_) {
+            return -1;
+        }
+        int raw = 0;
+        if (adc_oneshot_read(battery_adc_handle_, battery_adc_channel_, &raw) != ESP_OK) {
+            return -1;
+        }
+        int adc_mv = 0;
+        if (battery_cali_handle_) {
+            if (adc_cali_raw_to_voltage(battery_cali_handle_, raw, &adc_mv) != ESP_OK) {
+                adc_mv = raw * 3100 / 4095;
+            }
+        } else {
+            adc_mv = raw * 3100 / 4095;
+        }
+        // 分压比 R5/(R4+R5) = 4.7 / (1.5 + 4.7) = 4.7 / 6.2
+        return static_cast<int>(adc_mv * 6.2f / 4.7f + 0.5f);
+    }
+
+    void SampleBatteryOnce(bool init_phase) {
+        bool raw_charging = (gpio_get_level(BATTERY_CHGR_GPIO) == 0);
+        auto& app = Application::GetInstance();
+        bool is_speaking = !init_phase && (app.GetDeviceState() == kDeviceStateSpeaking);
+
+        int new_level = battery_level_;
+        if (!is_speaking) {
+            int bat_mv = ReadBatteryMillivolts();
+            if (bat_mv > 2000 && bat_mv < 5200) {
+                battery_mv_buf_[battery_mv_idx_] = bat_mv;
+                battery_mv_idx_ = (battery_mv_idx_ + 1) % kBatteryFilterSize;
+                if (battery_mv_count_ < kBatteryFilterSize) {
+                    battery_mv_count_++;
+                }
+                int sum = 0;
+                for (int i = 0; i < battery_mv_count_; ++i) {
+                    sum += battery_mv_buf_[i];
+                }
+                int avg_mv = sum / battery_mv_count_;
+                new_level = VoltageToPercent(avg_mv);
+                battery_ready_ = true;
+            }
+        }
+
+        bool trigger_plugged_in = false;
+        bool trigger_low_sleep = false;
+        int report_level = new_level;
+
+        {
+            std::lock_guard<std::mutex> lock(battery_mutex_);
+            battery_level_ = new_level;
+            battery_charging_ = raw_charging;
+            report_level = battery_level_;
+        }
+
+        if (init_phase) {
+            last_stable_charging_ = raw_charging;
+            level_before_charge_ = report_level;
+            return;
+        }
+
+        battery_ticks_++;
+
+        // 1) 充电状态防抖（约 2 秒确认从“未充电”变为“正在充电”）
+        if (raw_charging != last_stable_charging_) {
+            charge_debounce_cnt_++;
+            if (charge_debounce_cnt_ >= 2) {
+                bool was_charging = last_stable_charging_;
+                last_stable_charging_ = raw_charging;
+                charge_debounce_cnt_ = 0;
+                if (!was_charging && raw_charging) {
+                    // 低电插电彩蛋：电量 <= 20% 时插电触发一次
+                    if (battery_ready_ && level_before_charge_ <= 20 && !plugged_in_reported_) {
+                        plugged_in_reported_ = true;
+                        trigger_plugged_in = true;
+                    }
+                    low_bat_debounce_cnt_ = 0;
+                    low_bat_sleep_triggered_ = false;
+                } else if (was_charging && !raw_charging) {
+                    // 拔电后重置插电播报标记
+                    plugged_in_reported_ = false;
+                }
+            }
+        } else {
+            charge_debounce_cnt_ = 0;
+            if (!raw_charging) {
+                level_before_charge_ = report_level;
+            }
+        }
+
+        // 2) 10% 极低电主动触发（开机满 10 秒且连续 3 秒未充电 < 10% 才触发）
+        if (battery_ready_ && battery_ticks_ >= 10 && !raw_charging && report_level < 10) {
+            low_bat_debounce_cnt_++;
+            if (low_bat_debounce_cnt_ >= 3 && !low_bat_sleep_triggered_) {
+                low_bat_sleep_triggered_ = true;
+                trigger_low_sleep = true;
+            }
+        } else {
+            low_bat_debounce_cnt_ = 0;
+        }
+
+        if (trigger_plugged_in) {
+            ESP_LOGI(TAG, "Low-battery plugged-in detected (level=%d%%), reporting to server", report_level);
+            app.ReportBatteryEvent("plugged_in", report_level, true);
+        } else if (trigger_low_sleep) {
+            ESP_LOGW(TAG, "Critical low battery (<10%%, level=%d%%), triggering sleep flow", report_level);
+            app.ReportBatteryEvent("low_battery_sleep", report_level, false);
+        }
+    }
+
+    void InitializeBatteryMonitor() {
+        // 配置 TP4054 CHGR 引脚（开漏低电平有效，开启内部上拉）
+        gpio_config_t chgr_cfg = {};
+        chgr_cfg.pin_bit_mask = (1ULL << BATTERY_CHGR_GPIO);
+        chgr_cfg.mode = GPIO_MODE_INPUT;
+        chgr_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+        chgr_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        chgr_cfg.intr_type = GPIO_INTR_DISABLE;
+        gpio_config(&chgr_cfg);
+
+        adc_unit_t unit = ADC_UNIT_1;
+        adc_channel_t chan = ADC_CHANNEL_9;
+        if (adc_oneshot_io_to_channel(BATTERY_ADC_GPIO, &unit, &chan) != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to map BATTERY_ADC_GPIO to ADC channel");
+            return;
+        }
+        battery_adc_channel_ = chan;
+
+        adc_oneshot_unit_init_cfg_t unit_cfg = {};
+        unit_cfg.unit_id = unit;
+        if (adc_oneshot_new_unit(&unit_cfg, &battery_adc_handle_) != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to init battery ADC unit");
+            return;
+        }
+
+        adc_oneshot_chan_cfg_t chan_cfg = {};
+        chan_cfg.atten = ADC_ATTEN_DB_12;
+        chan_cfg.bitwidth = ADC_BITWIDTH_DEFAULT;
+        adc_oneshot_config_channel(battery_adc_handle_, battery_adc_channel_, &chan_cfg);
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+        adc_cali_curve_fitting_config_t cali_cfg = {};
+        cali_cfg.unit_id = unit;
+        cali_cfg.chan = battery_adc_channel_;
+        cali_cfg.atten = ADC_ATTEN_DB_12;
+        cali_cfg.bitwidth = ADC_BITWIDTH_DEFAULT;
+        if (adc_cali_create_scheme_curve_fitting(&cali_cfg, &battery_cali_handle_) != ESP_OK) {
+            battery_cali_handle_ = nullptr;
+        }
+#endif
+
+        // 开机初始采样 4 次建立基线
+        for (int i = 0; i < 4; ++i) {
+            SampleBatteryOnce(true);
+        }
+        ESP_LOGI(TAG, "Battery monitor initialized: level=%d%% charging=%d",
+                 battery_level_, battery_charging_ ? 1 : 0);
+
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = [](void* arg) {
+            static_cast<CompactWifiBoard*>(arg)->SampleBatteryOnce(false);
+        };
+        timer_args.arg = this;
+        timer_args.name = "battery_mon";
+        if (esp_timer_create(&timer_args, &battery_timer_) == ESP_OK) {
+            esp_timer_start_periodic(battery_timer_, 1000000);  // 1s 周期
+        }
+    }
 
     void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
@@ -162,6 +384,34 @@ public:
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeTools();
+        InitializeBatteryMonitor();
+    }
+
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        std::lock_guard<std::mutex> lock(battery_mutex_);
+        level = battery_level_;
+        charging = battery_charging_;
+        discharging = !battery_charging_;
+        return true;
+    }
+
+    virtual void EnterDeepSleep() override {
+        ESP_LOGW(TAG, "Entering Deep Sleep due to critical low battery...");
+        if (battery_timer_) {
+            esp_timer_stop(battery_timer_);
+        }
+        if (auto codec = GetAudioCodec()) {
+            codec->EnableOutput(false);
+            codec->EnableInput(false);
+        }
+        if (panel_) {
+            esp_lcd_panel_disp_on_off(panel_, false);
+        }
+        esp_wifi_stop();
+        // 支持按 BOOT 键唤醒，或插电重启
+        esp_sleep_enable_ext0_wakeup(BOOT_BUTTON_GPIO, 0);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_deep_sleep_start();
     }
 
     virtual Led* GetLed() override {

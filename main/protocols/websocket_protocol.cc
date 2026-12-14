@@ -293,6 +293,15 @@ std::string WebsocketProtocol::GetHelloMessage() {
     cJSON_AddNumberToObject(audio_params, "channels", 1);
     cJSON_AddNumberToObject(audio_params, "frame_duration", OPUS_FRAME_DURATION_MS);
     cJSON_AddItemToObject(root, "audio_params", audio_params);
+    int bat_level = 100;
+    bool bat_charging = false;
+    bool bat_discharging = true;
+    if (Board::GetInstance().GetBatteryLevel(bat_level, bat_charging, bat_discharging)) {
+        cJSON* battery = cJSON_CreateObject();
+        cJSON_AddNumberToObject(battery, "level", bat_level);
+        cJSON_AddBoolToObject(battery, "charging", bat_charging);
+        cJSON_AddItemToObject(root, "battery", battery);
+    }
     auto json_str = cJSON_PrintUnformatted(root);
     std::string message(json_str);
     cJSON_free(json_str);

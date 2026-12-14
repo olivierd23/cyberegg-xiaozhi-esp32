@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "assets.h"
+#include "board.h"
 
 #include <esp_log.h>
 
@@ -84,9 +85,26 @@ void Protocol::SendAbortSpeaking(AbortReason reason) {
 }
 
 void Protocol::SendWakeWordDetected(const std::string& wake_word) {
+    int level = 100;
+    bool charging = false;
+    bool discharging = true;
+    bool has_battery = Board::GetInstance().GetBatteryLevel(level, charging, discharging);
     std::string json = "{\"session_id\":\"" + session_id_ +
                        "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" + wake_word +
-                       "\"}";
+                       "\"";
+    if (has_battery) {
+        json += ",\"battery\":{\"level\":" + std::to_string(level) +
+                ",\"charging\":" + std::string(charging ? "true" : "false") + "}";
+    }
+    json += "}";
+    SendText(json);
+}
+
+void Protocol::SendBatteryEvent(const std::string& event, int level, bool charging) {
+    std::string json = "{\"session_id\":\"" + session_id_ +
+                       "\",\"type\":\"battery\",\"event\":\"" + event +
+                       "\",\"level\":" + std::to_string(level) +
+                       ",\"charging\":" + std::string(charging ? "true" : "false") + "}";
     SendText(json);
 }
 
