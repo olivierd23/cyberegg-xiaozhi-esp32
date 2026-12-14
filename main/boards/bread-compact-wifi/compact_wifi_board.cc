@@ -85,7 +85,7 @@ private:
         return 0;
     }
 
-    int ReadBatteryMillivolts() {
+    int ReadBatteryMillivolts(int* out_raw = nullptr, int* out_adc_mv = nullptr) {
         if (!battery_adc_handle_) {
             return -1;
         }
@@ -101,18 +101,25 @@ private:
         } else {
             adc_mv = raw * 3100 / 4095;
         }
+        if (out_raw) *out_raw = raw;
+        if (out_adc_mv) *out_adc_mv = adc_mv;
         // 分压比 R5/(R4+R5) = 4.7 / (1.5 + 4.7) = 4.7 / 6.2
         return static_cast<int>(adc_mv * 6.2f / 4.7f + 0.5f);
     }
 
     void SampleBatteryOnce(bool init_phase) {
-        bool raw_charging = (gpio_get_level(BATTERY_CHGR_GPIO) == 0);
+        int gpio12_lvl = gpio_get_level(BATTERY_CHGR_GPIO);
+        bool raw_charging = (gpio12_lvl == 0);
         auto& app = Application::GetInstance();
         bool is_speaking = !init_phase && (app.GetDeviceState() == kDeviceStateSpeaking);
 
         int new_level = battery_level_;
+        int raw = -1;
+        int adc_mv = -1;
+        int bat_mv = -1;
+        int avg_mv = -1;
         if (!is_speaking) {
-            int bat_mv = ReadBatteryMillivolts();
+            bat_mv = ReadBatteryMillivolts(&raw, &adc_mv);
             if (bat_mv > 2000 && bat_mv < 5200) {
                 battery_mv_buf_[battery_mv_idx_] = bat_mv;
                 battery_mv_idx_ = (battery_mv_idx_ + 1) % kBatteryFilterSize;
@@ -123,7 +130,7 @@ private:
                 for (int i = 0; i < battery_mv_count_; ++i) {
                     sum += battery_mv_buf_[i];
                 }
-                int avg_mv = sum / battery_mv_count_;
+                avg_mv = sum / battery_mv_count_;
                 new_level = VoltageToPercent(avg_mv);
                 battery_ready_ = true;
             }
@@ -143,10 +150,18 @@ private:
         if (init_phase) {
             last_stable_charging_ = raw_charging;
             level_before_charge_ = report_level;
+            ESP_LOGI(TAG, "[BAT_DIAG][INIT] raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% gpio12=%d charging=%d cali=%d",
+                     raw, adc_mv, bat_mv, avg_mv, report_level, gpio12_lvl, raw_charging ? 1 : 0,
+                     battery_cali_handle_ ? 1 : 0);
             return;
         }
 
         battery_ticks_++;
+        if (battery_ticks_ % 2 == 0) {
+            ESP_LOGI(TAG, "[BAT_DIAG] tick=%d raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% gpio12=%d charging=%d cali=%d speaking=%d",
+                     battery_ticks_, raw, adc_mv, bat_mv, avg_mv, report_level, gpio12_lvl,
+                     raw_charging ? 1 : 0, battery_cali_handle_ ? 1 : 0, is_speaking ? 1 : 0);
+        }
 
         // 1) 充电状态防抖（约 2 秒确认从“未充电”变为“正在充电”）
         if (raw_charging != last_stable_charging_) {
@@ -175,7 +190,7 @@ private:
             }
         }
 
-        // 2) 10% 极低电主动触发（开机满 10 秒且连续 3 秒未充电 < 10% 才触发）
+        // 2) 10% 极低电主动触发（诊断构建临时屏蔽自动 Deep Sleep，仅打印日志）
         if (battery_ready_ && battery_ticks_ >= 10 && !raw_charging && report_level < 10) {
             low_bat_debounce_cnt_++;
             if (low_bat_debounce_cnt_ >= 3 && !low_bat_sleep_triggered_) {
@@ -190,8 +205,7 @@ private:
             ESP_LOGI(TAG, "Low-battery plugged-in detected (level=%d%%), reporting to server", report_level);
             app.ReportBatteryEvent("plugged_in", report_level, true);
         } else if (trigger_low_sleep) {
-            ESP_LOGW(TAG, "Critical low battery (<10%%, level=%d%%), triggering sleep flow", report_level);
-            app.ReportBatteryEvent("low_battery_sleep", report_level, false);
+            ESP_LOGW(TAG, "[BAT_DIAG] Critical low battery (<10%%, level=%d%%), deep sleep temporarily suppressed for diagnostics", report_level);
         }
     }
 
