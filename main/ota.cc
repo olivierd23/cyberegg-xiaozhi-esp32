@@ -94,12 +94,9 @@ std::string Ota::GetCheckVersionUrl() {
         ESP_LOGW(TAG, "Ignoring invalid saved OTA URL; using the default");
         url.clear();
     }
-    // 自动迁移 NVS 中残留的旧内网 OTA 地址，保留已有家庭 Wi-Fi 配网信息
-    if (!url.empty() && url != CONFIG_OTA_URL &&
-        (url.rfind("http://192.168.", 0) == 0 ||
-         url.rfind("http://10.", 0) == 0 ||
-         url.rfind("http://127.", 0) == 0)) {
-        ESP_LOGW(TAG, "Migrating legacy LAN ota_url (%s) to %s", url.c_str(), CONFIG_OTA_URL);
+    // 启动时自动将 NVS 中残留的旧 OTA 地址同步为固件默认纯局域网地址，保留已有家庭 Wi-Fi 配网信息
+    if (!url.empty() && url != CONFIG_OTA_URL) {
+        ESP_LOGW(TAG, "Migrating saved ota_url (%s) to LAN default %s", url.c_str(), CONFIG_OTA_URL);
         Settings rw_settings("wifi", true);
         rw_settings.SetString("ota_url", CONFIG_OTA_URL);
         url = CONFIG_OTA_URL;

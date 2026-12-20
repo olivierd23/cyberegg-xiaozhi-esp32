@@ -5,11 +5,6 @@
 #include "system_info.h"
 
 #include <esp_log.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <cJSON.h>
 #include <cstring>
 #include "assets/lang_config.h"
@@ -17,49 +12,7 @@
 #define TAG "WS"
 
 namespace {
-constexpr const char* kLanHost = "192.168.3.212";
-constexpr int kLanPort = 8000;
 constexpr const char* kLanWsUrl = "ws://192.168.3.212:8000/xiaozhi/v1/";
-constexpr int kLanProbeTimeoutMs = 1500;
-
-bool ProbeTcpHost(const char* host, int port, int timeout_ms) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-        return false;
-    }
-    int flags = fcntl(sock, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-    }
-    struct sockaddr_in addr {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) <= 0) {
-        close(sock);
-        return false;
-    }
-    int res = connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    bool ok = false;
-    if (res == 0) {
-        ok = true;
-    } else if (errno == EINPROGRESS) {
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(sock, &wfds);
-        struct timeval tv {};
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (select(sock + 1, nullptr, &wfds, nullptr, &tv) > 0) {
-            int so_error = 0;
-            socklen_t len = sizeof(so_error);
-            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &len) == 0 && so_error == 0) {
-                ok = true;
-            }
-        }
-    }
-    close(sock);
-    return ok;
-}
 }  // namespace
 
 WebsocketProtocol::WebsocketProtocol() { event_group_handle_ = xEventGroupCreate(); }
@@ -226,33 +179,18 @@ bool WebsocketProtocol::OpenAudioChannel() {
         }
     });
 
-    std::string target_url = url;
-    bool using_lan = false;
-    if (url != kLanWsUrl) {
-        ESP_LOGI(TAG, "[Route] Probing LAN local server %s:%d (timeout %dms)...",
-                 kLanHost, kLanPort, kLanProbeTimeoutMs);
-        if (ProbeTcpHost(kLanHost, kLanPort, kLanProbeTimeoutMs)) {
-            target_url = kLanWsUrl;
-            using_lan = true;
-            ESP_LOGI(TAG, "[Route] Hit LAN local server -> %s", target_url.c_str());
-        } else {
-            ESP_LOGW(TAG, "[Route] LAN unavailable/timeout, fallback to AWS cloud -> %s",
-                     url.c_str());
-        }
+    // 纯局域网单端模式：强制直连本地 CyberEgg 服务端，避免拨号已下线的旧云端地址
+    const std::string target_url = kLanWsUrl;
+    if (!url.empty() && url != target_url) {
+        ESP_LOGW(TAG, "[Route] Overriding saved ws_url (%s) with LAN-only -> %s",
+                 url.c_str(), target_url.c_str());
     }
 
-    ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", target_url.c_str(), version_);
+    ESP_LOGI(TAG, "Connecting to LAN websocket server: %s with version: %d", target_url.c_str(), version_);
     auto connected = websocket_->Connect(target_url.c_str());
-    if (!connected && using_lan && !url.empty() && url != target_url) {
-        ESP_LOGW(TAG, "[Route] LAN WebSocket handshake failed (%s), fallback to AWS cloud -> %s",
-                 connected.error().ToString().c_str(), url.c_str());
-        target_url = url;
-        using_lan = false;
-        connected = websocket_->Connect(target_url.c_str());
-    }
     if (!connected) {
-        ESP_LOGE(TAG, "Failed to connect to websocket server: %s",
-                 connected.error().ToString().c_str());
+        ESP_LOGE(TAG, "[Route] Failed to connect to LAN websocket server (%s): %s",
+                 target_url.c_str(), connected.error().ToString().c_str());
         SetError(Lang::Strings::SERVER_NOT_CONNECTED, target_url);
         return false;
     }
