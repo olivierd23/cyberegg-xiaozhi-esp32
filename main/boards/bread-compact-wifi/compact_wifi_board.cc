@@ -90,7 +90,9 @@ private:
         return 0;
     }
 
-    int ReadBatteryMillivolts(int* out_raw = nullptr, int* out_adc_mv = nullptr, int* out_timeouts = nullptr) {
+    int ReadBatteryMillivolts(int* out_raw = nullptr, int* out_adc_mv = nullptr,
+                              int* out_timeouts = nullptr, bool* out_saturated = nullptr) {
+        if (out_saturated) *out_saturated = false;
         if (!battery_adc_handle_) {
             return -1;
         }
@@ -136,8 +138,15 @@ private:
         if (out_raw) *out_raw = raw;
         if (out_adc_mv) *out_adc_mv = adc_mv;
 
+        // 顶部饱和钳位：ESP-IDF curve_fitting 在 raw 逼近 4095 时多项式外推会飙升至异常高值（如 5003mV），
+        // 命中顶部饱和（raw >= 4085 或 adc_mv >= 3100）直接钳位为满电 4200mV，避免被 <=5200mV 过滤器误丢弃
+        bool saturated = (raw >= 4085 || adc_mv >= 3100);
+        if (out_saturated) *out_saturated = saturated;
+        if (saturated) {
+            return 4200;
+        }
+
         // 万用表实测分压电阻 R4=1.50kΩ、R5=4.64kΩ -> 分压比 R5/(R4+R5) = 4.64 / 6.14
-        // 注：满电 4.20V 对应分压约 3.17V-3.19V，可能触及 ESP32-S3 ADC_ATTEN_DB_12 顶部饱和（raw≈4095），属满电封顶特性
         return static_cast<int>(adc_mv * 6.14f / 4.64f + 0.5f);
     }
 
@@ -158,9 +167,10 @@ private:
         int bat_mv = -1;
         int avg_mv = -1;
         int sample_timeouts = 0;
+        bool saturated = false;
 
         if (!is_busy_load) {
-            bat_mv = ReadBatteryMillivolts(&raw, &adc_mv, &sample_timeouts);
+            bat_mv = ReadBatteryMillivolts(&raw, &adc_mv, &sample_timeouts, &saturated);
             battery_adc_timeout_cnt_ += sample_timeouts;
             if (bat_mv > 2000 && bat_mv <= 5200) {
                 battery_invalid_streak_ = 0;
@@ -174,7 +184,7 @@ private:
                     sum += battery_mv_buf_[i];
                 }
                 avg_mv = sum / battery_mv_count_;
-                new_level = (raw >= 4090) ? 100 : VoltageToPercent(avg_mv);
+                new_level = saturated ? 100 : VoltageToPercent(avg_mv);
                 if (battery_mv_count_ >= kBatteryMinReadySamples) {
                     new_ready = true;
                 }
@@ -203,17 +213,17 @@ private:
         if (init_phase) {
             last_stable_charging_ = raw_charging;
             level_before_charge_ = report_level;
-            ESP_LOGI(TAG, "[BAT_DIAG][INIT] raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% ready=%d timeout_cnt=%d gpio12=%d charging=%d cali=%d",
-                     raw, adc_mv, bat_mv, avg_mv, report_level, new_ready ? 1 : 0, battery_adc_timeout_cnt_,
-                     gpio12_lvl, raw_charging ? 1 : 0, battery_cali_handle_ ? 1 : 0);
+            ESP_LOGI(TAG, "[BAT_DIAG][INIT] raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% ready=%d sat=%d timeout_cnt=%d gpio12=%d charging=%d cali=%d",
+                     raw, adc_mv, bat_mv, avg_mv, report_level, new_ready ? 1 : 0, saturated ? 1 : 0,
+                     battery_adc_timeout_cnt_, gpio12_lvl, raw_charging ? 1 : 0, battery_cali_handle_ ? 1 : 0);
             return;
         }
 
         battery_ticks_++;
         if (battery_ticks_ % 10 == 0) {
-            ESP_LOGI(TAG, "[BAT_DIAG] tick=%d raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% ready=%d timeout_cnt=%d gpio12=%d charging=%d cali=%d speaking=%d",
+            ESP_LOGI(TAG, "[BAT_DIAG] tick=%d raw=%d adc_mv=%d vbat_mv=%d avg_mv=%d level=%d%% ready=%d sat=%d timeout_cnt=%d gpio12=%d charging=%d cali=%d speaking=%d",
                      battery_ticks_, raw, adc_mv, bat_mv, avg_mv, report_level, new_ready ? 1 : 0,
-                     battery_adc_timeout_cnt_, gpio12_lvl, raw_charging ? 1 : 0,
+                     saturated ? 1 : 0, battery_adc_timeout_cnt_, gpio12_lvl, raw_charging ? 1 : 0,
                      battery_cali_handle_ ? 1 : 0, is_speaking ? 1 : 0);
         }
 
@@ -303,6 +313,17 @@ private:
         // 开机初始采样 4 次建立基线（在 Wi-Fi 启动前完成，快速就绪）
         for (int i = 0; i < 4; ++i) {
             SampleBatteryOnce(true);
+        }
+        if (battery_cali_handle_) {
+            static constexpr int kTestRaws[] = {2000, 2500, 3000, 3400, 3700, 4000, 4085, 4095};
+            int mvs[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            for (int i = 0; i < 8; ++i) {
+                if (adc_cali_raw_to_voltage(battery_cali_handle_, kTestRaws[i], &mvs[i]) != ESP_OK) {
+                    mvs[i] = -1;
+                }
+            }
+            ESP_LOGI(TAG, "[BAT_DIAG][CALI_MAP] 2000=%d 2500=%d 3000=%d 3400=%d 3700=%d 4000=%d 4085=%d 4095=%d (mV)",
+                     mvs[0], mvs[1], mvs[2], mvs[3], mvs[4], mvs[5], mvs[6], mvs[7]);
         }
         ESP_LOGI(TAG, "Battery monitor initialized: unit=%d chan=%d level=%d%% ready=%d charging=%d",
                  static_cast<int>(battery_adc_unit_), static_cast<int>(battery_adc_channel_),
