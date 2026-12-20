@@ -264,21 +264,34 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
             lv_label_set_text(battery_label_, battery_icon_);
         }
 
-        // Check low battery popup only when clock tick event is triggered
-        // Because when initializing, the battery level is not ready yet.
-        if (low_battery_popup_ != nullptr && !update_all) {
-            if (strcmp(icon, MATERIAL_SYMBOLS_BATTERY_ANDROID_0) == 0 && discharging) {
-                if (lv_obj_has_flag(low_battery_popup_,
-                                    LV_OBJ_FLAG_HIDDEN)) {  // Show if low battery popup is hidden
-                    lv_obj_remove_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+        // 屏蔽 BATTERY_NEED_CHARGE（“需要充电”）弹窗显示；仅保留纯低电 OGG_LOW_BATTERY 提示音，
+        // 且必须满足：GetBatteryLevel() 已就绪返回 true、未充电、电量 <= 0 连续持续 >= 30s 才单次触发。
+        if (low_battery_popup_ != nullptr && !lv_obj_has_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (!update_all) {
+            if (discharging && battery_level <= 0) {
+                if (low_battery_zero_ticks_ < 3600) {
+                    low_battery_zero_ticks_++;
+                }
+                if (low_battery_zero_ticks_ >= 30 && !low_battery_sound_played_) {
+                    low_battery_sound_played_ = true;
                     app.Schedule([&app]() { app.PlaySound(Lang::Sounds::OGG_LOW_BATTERY); });
                 }
             } else {
-                // Hide the low battery popup when the battery is not empty
-                if (!lv_obj_has_flag(low_battery_popup_,
-                                     LV_OBJ_FLAG_HIDDEN)) {  // Hide if low battery popup is shown
-                    lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+                low_battery_zero_ticks_ = 0;
+                if (charging || battery_level >= 20) {
+                    low_battery_sound_played_ = false;
                 }
+            }
+        }
+    } else if (!update_all) {
+        // 电池未就绪时不累计、不弹窗、不响提示音
+        low_battery_zero_ticks_ = 0;
+        if (low_battery_popup_ != nullptr) {
+            DisplayLockGuard lock(this);
+            if (!lv_obj_has_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
             }
         }
     }
